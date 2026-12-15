@@ -21,10 +21,16 @@ Row {
 
   readonly property string tool: Quickshell.env("HOME") + "/.local/bin/taskman-end"
 
+  // If the helper is not installed, a toast says so instead of doing nothing.
   function end(force) {
     var target = armedFor
     armedFor = 0
-    if (target > 1) Quickshell.execDetached(force ? [tool, String(target), "--force"] : [tool, String(target)])
+    if (target > 1) {
+      var script = 't="$1"; shift; if [ -x "$t" ]; then exec "$t" "$@"; else '
+        + 'omarchy-shell dynamic-island toast "End task" "Needs taskman-end (see README)" "󰅖" "dim"; fi'
+      var args = force ? [String(target), "--force"] : [String(target)]
+      Quickshell.execDetached(["sh", "-c", script, "sh", tool].concat(args))
+    }
     done()
   }
 
