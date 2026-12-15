@@ -7,6 +7,22 @@ bar shows live readouts for CPU, GPU, memory, disks, network, sensors and batter
 Click one to open a panel with history graphs, the apps that are open, and the
 background services.
 
+## Screenshots
+
+<img src="assets/screenshots/cpu.png" alt="The CPU tab of Cornerstone Stats" width="640">
+
+CPU tab
+
+<img src="assets/screenshots/gpu.png" alt="The GPU tab of Cornerstone Stats" width="640">
+
+GPU tab
+
+<img src="assets/screenshots/memory.png" alt="The Memory tab of Cornerstone Stats" width="640">
+
+Memory tab
+
+These are real numbers from the author's PC, so the process names are his.
+
 ## What it shows
 
 In the bar, one readout per module. Each is a mini graph, a ring, a figure, or a
