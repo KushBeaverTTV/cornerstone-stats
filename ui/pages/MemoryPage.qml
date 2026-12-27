@@ -109,6 +109,7 @@ Page {
       allRows: page.procs ? page.procs.all : []
       total: page.procs ? Format.number(page.procs.count) : 0
       columns: [{ key: "mem", kind: "size", title: "" }]
+      groups: true
       empty: page.procs ? "Nothing resident" : "Measuring…"
     }
   }

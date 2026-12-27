@@ -300,7 +300,7 @@ Page {
         required property int index
         readonly property var modelData: (page.problems)[index] || ({})
         readonly property var words: Hardware.problem(modelData.check)
-        readonly property var command: Hardware.fixCommand(modelData.check)
+        readonly property var command: Hardware.fixCommand(modelData.check, modelData.volume)
         width: parent.width
         height: Math.max(explain.implicitHeight, fix.visible ? fix.implicitHeight : 0)
 

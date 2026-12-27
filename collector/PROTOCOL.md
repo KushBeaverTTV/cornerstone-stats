@@ -17,6 +17,7 @@ object that is itself optional). Never send NaN or Infinity.
     cornerstone-stats-collector once                    print one full frame (tests)
     cornerstone-stats-collector summon ADDRESS          bring a Hyprland window to the current workspace and focus it
     cornerstone-stats-collector close PID               politely close every window of that process
+    cornerstone-stats-collector close-window ADDRESS    politely close one window (a Hyprland address like 0x55d1c0a0b2c0)
     cornerstone-stats-collector unit SCOPE ACTION UNIT  start|stop|restart a systemd unit (SCOPE user|system; system via pkexec)
 
 `bin/collector` (a POSIX sh launcher) picks the binary for the machine
@@ -32,6 +33,8 @@ so the panel shows the reason instead of restarting it in a loop.
                         sensors, power, services, settings, or none
     interval SECONDS    0.1 to 30
     publicip            look up the public address now (background thread)
+    group PID           expand that process group in the procs block (0 closes it): the frame
+                        then carries procs.group with its members and their Hyprland windows
     refresh             send the next frame at once and redo the page extras
                         (apps, services) instead of waiting for their own timer
     quit
@@ -51,7 +54,8 @@ Top level, always present:
 ### cpu (always)
 
     model        "AMD Ryzen 9 5950X 16-Core Processor"
-    cores        physical cores
+    cores        physical cores (package + cluster + core id, so ARM clusters that
+                 number their cores from zero are counted right)
     threads      logical CPUs
     usage        { total, user, system, iowait }   percent of the whole machine
     perThread    [percent]  one per logical CPU, in CPU order
@@ -59,6 +63,11 @@ Top level, always present:
     mhz          average current clock
     temp         package temperature (k10temp Tctl/Tdie, coretemp package, zenpower, cpu_thermal)
     watts        package power: RAPL, else zenpower's core + SoC rails, else an APU's hwmon, else null
+    powerLimit   package power limit in watts: RAPL PL1 (constraint_0_power_limit_uw), else an
+                 integrated AMD APU's hwmon power1_cap, else null (the UI falls back to a
+                 TDP class guessed from the model name)
+    stall        { some, full }  /proc/pressure/cpu avg10, percent (share of the last 10 s
+                 in which some, or every, task waited for the CPU)
     load         [1m, 5m, 15m]
     uptime       seconds
 
@@ -83,7 +92,11 @@ kernel), so `apps + shared + cached + free = total` and a ring of them closes.
     name         marketing name ("Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M")
     integrated   bool
     asleep       bool   runtime-suspended; then load/mhz/temp/watts are null and the card is not woken
-    load         percent or null (i915/xe report none)
+    load         percent or null; i915/xe have no gpu_busy_percent, so their render
+                 load is estimated from the change in GT0 idle residency between
+                 samples (xe tile0/gt0/gtidle/idle_residency_ms; i915 gt/gt0 or
+                 power/ rc6_residency_ms + rc6p + rc6pp, skipped when rc6_enable
+                 reads 0) and is null until a second reading exists
     mhz, memMhz  MHz or null
     temp         edge temperature or null
     hotspot      junction temperature or null
@@ -98,9 +111,13 @@ kernel), so `apps + shared + cached + free = total` and a ring of them closes.
                  system memory its clients hold. NVIDIA's proprietary driver may not expose
                  fdinfo; its processes are then missing.
 
-amdgpu cards must not be kept awake by reading them: when runtime PM may
-suspend a card (power/control == "auto" and it is active), read it at most once
-per autosuspend delay plus a margin and repeat the last values in between.
+amdgpu, i915 and xe cards must not be kept awake by reading them: when runtime
+PM may suspend a card (power/control == "auto" and it is active), read it at
+most once per autosuspend delay plus a margin and repeat the last values in
+between. A negative autosuspend_delay_ms means the kernel never suspends it.
+A suspended i915/xe card is never touched (shown asleep, its baseline dropped);
+a card that has just woken records a new baseline and shows no load until its
+next read window.
 
 ### disks (always)
 
@@ -139,7 +156,8 @@ Volumes, drive ids and checks are refreshed every 10 s or when
     rx, tx         bytes/s over real interfaces (not lo, not virtual bridges/veth/docker)
     online         bool, a default route exists
     defaultIface   name or ""
-    publicIp       "" until looked up (only after a publicip command)
+    publicIp       "" until looked up (only after a publicip command). The lookup follows no
+                   redirects, accepts only an HTTP 200 and at most 64 bytes.
     ifaces         [{ name, up, isDefault, kind, ssid, signal, bitrate, speed, ipv4, ipv6,
                       rx, tx, rxTotal, txTotal }]
                    kind "ethernet" | "wifi" | "vpn" | "other"; signal dBm or null; bitrate Mb/s or null
@@ -169,12 +187,20 @@ readable ("Tctl", "edge", "Composite", "Fan 1"). An unlabeled temperature is
 "" when it is its chip's only one (show the group alone: "Wi-Fi") and its
 number ("1", "2") when there are several ("ACPI 1"). Unlabeled fans are "Fan N".
 `critical` is the chip's crit (else max) limit or null. NVIDIA cards without hwmon
-appear here too, from nvidia-smi.
+appear here too, from nvidia-smi. Apple SMC fans are read from the ACPI device
+`/sys/bus/acpi/devices/APP0001:00` (id `applesmc/fanN`, group SMC); once those
+exist, the fan readings of a Mac's built-in GPU (0 rpm tachometers it does not
+have) are dropped, while a card behind an external/Thunderbolt PCIe port keeps
+its own. On Apple silicon (`macsmc_hwmon`), temperatures labelled with only a
+raw four-character key like `TVA0` are left out; named temperatures and fans
+stay.
 
 ### power (always)
 
     rapl      { package, core, uncore, dram, psys }  watts, each null when unreadable
     psu       watts from a PSU hwmon (corsairpsu, nzxt etc.) or null
+    system    whole-machine watts from an Apple silicon SMC (macsmc_hwmon power
+              input labelled "Total System Power") or null
     raplHint  true when RAPL exists but is unreadable without root
 
 ### battery (always; null on a desktop with nothing)
@@ -183,6 +209,11 @@ appear here too, from nvidia-smi.
     acOnline, watts, timeToEmpty, timeToFull (minutes or null), energyNow, energyFull,
     energyDesign (Wh), health (percent of design), cycles, voltage (V), model, technology,
     peripherals [{ name, percent, status }]   (mice, headsets: power_supply scope Device)
+                 Each device battery is read at most once every 10 minutes (a failed read
+                 keeps the last value and retries after 30 s): reading capacity makes the
+                 kernel query the device, which disconnects some (Apple's Magic Mouse). A
+                 peripheral that reports present=0 (an unpaired stylus on a touchscreen) is
+                 skipped without reading its capacity or status.
 
 `present` is false and the main-battery fields null when only peripherals exist.
 
@@ -202,6 +233,9 @@ name ("chrome x17"), represented by the pid of its oldest member.
     byDrive    only while focus is disks: { volumeKey: [row] } programs with files open on
                each volume (network shares too), by read+write then memory, at most 12 each;
                rows can have zero I/O. Absent until the first walk (about 2 s).
+    group      only after stdin `group PID` (else absent): { pid, members: [{ pid, start,
+               mem, cpu, windows: [{ address, title, class }] }] } — the processes of that
+               group (same user and display name), and the Hyprland windows each one owns.
 
 procs is null for the first ~250 ms after a panel opens: per-process figures
 need two readings, so the second is taken at once and the frame follows it.

@@ -116,6 +116,38 @@ pub fn summon(address: &str) -> i32 {
     0
 }
 
+/// Close one window by its address, as its close button would.
+pub fn close_window(address: &str) -> i32 {
+    if !valid_address(address) {
+        eprintln!("close-window: not a window address");
+        return 2;
+    }
+    if dispatch(&format!("hl.dsp.window.close({{ window = {} }})", lua_string(&format!("address:{address}")))) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Every open window by owning process: pid -> [(address, title, class)].
+pub fn windows_by_pid() -> HashMap<u32, Vec<(String, String, String)>> {
+    let mut out: HashMap<u32, Vec<(String, String, String)>> = HashMap::new();
+    let clients = json("j/clients").and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    for c in clients {
+        let Some(pid) = c["pid"].as_i64().filter(|p| *p > 1) else { continue };
+        let address = c["address"].as_str().unwrap_or("").to_string();
+        if !valid_address(&address) {
+            continue;
+        }
+        out.entry(pid as u32).or_default().push((
+            address,
+            c["title"].as_str().unwrap_or("").to_string(),
+            c["class"].as_str().unwrap_or("").to_string(),
+        ));
+    }
+    out
+}
+
 /// Ask every window of a process to close, as its close button would.
 pub fn close(pid: &str) -> i32 {
     let Ok(pid) = pid.parse::<i64>() else {

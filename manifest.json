@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "cornerstone.stats",
   "name": "Cornerstone Stats",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "author": "Kush Beaver Productionz",
   "license": "MIT",
-  "description": "System stats, a task manager and a services manager in one bar widget: live readouts in the bar, and a panel with history graphs, sensors, power, open apps and background services.",
+  "description": "System stats, a task manager and a services manager in one bar widget: live readouts in the bar with pressure colours and wattage looks, and a panel with history graphs, sensors, power, open apps and background services.",
   "kinds": [
     "service",
     "bar-widget"
@@ -64,7 +64,8 @@
       "barSensors": "cpu",
       "barGpus": "discrete",
       "showGpuMemory": false,
-      "barLabels": "text"
+      "barLabels": "text",
+      "pressureLabels": true
     },
     "schema": [
       {
@@ -85,13 +86,15 @@
         "key": "style",
         "type": "enum",
         "label": "Bar style",
-        "description": "Default look of each bar readout: graph, ring, figure (text), graph and figure (both), or ring and figure. The Settings tab can choose per module; until either is set, CPU and GPU draw a graph, memory a ring, and disks a ring of space used.",
+        "description": "Default look of each bar readout: graph, ring, figure (text), graph and figure (both), ring and figure, wattage (watts), or a wattage history graph and figure (graph-watts). The Settings tab can choose per module; until either is set, CPU and GPU draw a graph, memory a ring, and disks a ring of space used.",
         "options": [
           "both",
           "graph",
           "ring",
           "text",
-          "ring-text"
+          "ring-text",
+          "watts",
+          "graph-watts"
         ],
         "defaultValue": "both"
       },
@@ -195,10 +198,17 @@
         "defaultValue": true
       },
       {
+        "key": "pressureLabels",
+        "type": "boolean",
+        "label": "Pressure colors on labels",
+        "description": "Highlight CPU and memory stalls, slow disks, high GPU load and busy network links on the bar labels.",
+        "defaultValue": true
+      },
+      {
         "key": "utilizationColors",
         "type": "boolean",
         "label": "Utilization colors",
-        "description": "Color bar utilization and the GPU tab's load and VRAM histories by grade.",
+        "description": "Color bar utilization, CPU/GPU wattage (against each device's power limit), and the GPU tab's load and VRAM histories by grade.",
         "defaultValue": false
       },
       {

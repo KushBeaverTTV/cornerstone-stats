@@ -309,17 +309,7 @@ impl Net {
         }
         let shared = self.public.clone();
         std::thread::spawn(move || {
-            let mut found = String::new();
-            if let Some(curl) = sys::system_program("curl") {
-                for url in ["https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me/ip"] {
-                    let out = sys::run(&curl, &["-s", "--max-time", "5", url], Duration::from_secs(7));
-                    let candidate = out.stdout.trim();
-                    if !candidate.is_empty() && candidate.len() <= 45 && candidate.parse::<std::net::IpAddr>().is_ok() {
-                        found = candidate.to_string();
-                        break;
-                    }
-                }
-            }
+            let found = sys::system_program("curl").map(|curl| lookup_public_ip(&curl, &PUBLIC_IP_URLS)).unwrap_or_default();
             if let Ok(mut p) = shared.lock() {
                 p.busy = false;
                 if !found.is_empty() {
@@ -369,6 +359,49 @@ impl Net {
     }
 }
 
+const PUBLIC_IP_URLS: [&str; 3] = [
+    "https://api.ipify.org",
+    "https://icanhazip.com",
+    "https://ifconfig.me/ip",
+];
+
+/// The first valid address one of the endpoints answers with, or "" when none
+/// does. curl follows no redirects and stops reading an answer longer than 64
+/// bytes; only a 200 answer counts, never the body of a redirect or an error.
+fn lookup_public_ip(curl: &std::path::Path, urls: &[&str]) -> String {
+    for url in urls {
+        let out = sys::run(
+            curl,
+            &[
+                "-s",
+                "--max-redirs",
+                "0",
+                "--max-filesize",
+                "64",
+                "--max-time",
+                "5",
+                "--write-out",
+                "\n%{response_code}",
+                url,
+            ],
+            Duration::from_secs(7),
+        );
+        let Some((body, status)) = out.stdout.rsplit_once('\n') else { continue };
+        if status.trim() != "200" {
+            continue;
+        }
+        let candidate = body.trim();
+        if !candidate.is_empty()
+            && candidate.len() <= 64
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+            && candidate.parse::<std::net::IpAddr>().is_ok()
+        {
+            return candidate.to_string();
+        }
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +424,33 @@ mod tests {
     fn wireless_levels() {
         let t = "Inter-| sta-|   Quality\n face | tus | link level noise\nwlp5s0: 0000   58.  -52.  -256        0      0      0      0      0        0\n";
         assert_eq!(parse_wireless(t).get("wlp5s0"), Some(&-52.0));
+    }
+
+    fn serve(response: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn public_ip_takes_a_plain_answer() {
+        let Some(curl) = sys::system_program("curl") else { return };
+        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n203.0.113.7\n");
+        assert_eq!(lookup_public_ip(&curl, &[&url]), "203.0.113.7");
+    }
+
+    #[test]
+    fn public_ip_ignores_redirects_and_their_bodies() {
+        let Some(curl) = sys::system_program("curl") else { return };
+        let url = serve("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 11\r\nConnection: close\r\n\r\n192.0.2.66\n");
+        assert_eq!(lookup_public_ip(&curl, &[&url]), "");
     }
 }

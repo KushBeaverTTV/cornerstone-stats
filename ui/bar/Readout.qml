@@ -4,6 +4,7 @@ import qs.Ui
 import "../../lib/Format.js" as Format
 import "../../lib/Hardware.js" as Hardware
 import "../../lib/Prefs.js" as Prefs
+import "../../lib/Graph.js" as Graph
 import "../kit" as Kit
 
 // One readout in the bar: a label (stacked letters, a short name, or a
@@ -51,6 +52,8 @@ WidgetButton {
   readonly property bool drawFigure: isDisk ? diskFigure && diskSpace : parts.figure && !isSensor
   readonly property bool drawRates: isDisk && diskFigure && diskSpeed
   readonly property bool twoSided: module === "network" || isDisk
+  // Wattage looks: CPU and GPU show power draw instead of load or usage.
+  readonly property bool wattMode: Prefs.wattLook(settings, module)
 
   // ------------------------------------------------------------- readings
 
@@ -67,8 +70,15 @@ WidgetButton {
   readonly property real memoryPercent: memory.total > 0 ? Format.number(memory.used) / memory.total * 100 : NaN
   readonly property bool charging: !!battery && (battery.status === "Charging" || battery.status === "Full")
 
+  // Wattage, as a percentage of the device's power limit (for grading).
+  readonly property var wattValue: module === "cpu" ? cpu.watts : (gpu ? gpu.watts : null)
+  readonly property real wattLimit: module === "cpu" ? Hardware.cpuPowerLimit(cpu)
+    : (gpu && Format.known(gpu.wattsCap) && Number(gpu.wattsCap) > 0 ? Number(gpu.wattsCap) : 0)
+  readonly property var wattPercent: wattMode ? Hardware.powerPercent(wattValue, wattLimit) : null
+
   // The percentage behind the figure, for utilization colours.
   readonly property var percent: {
+    if (wattMode) return wattPercent
     switch (module) {
       case "cpu": return cpu.usage ? cpu.usage.total : null
       case "gpu": return Hardware.gpuHasLoad(gpu) ? gpu.load : null
@@ -96,15 +106,34 @@ WidgetButton {
   }
   readonly property color figureColor: (grader ? grader(percent) : null) || foreground
 
+  // A wattage history is graded as a share of the power limit, like usage.
+  readonly property var barGrader: {
+    if (wattMode) {
+      if (!grader || !(wattLimit > 0)) return null
+      return function(w) { return grader(w / wattLimit * 100) }
+    }
+    return grader
+  }
+
+  // Pressure: the label (not the figure) turns the theme's warning or danger
+  // colour when tasks wait, a drive is slow, or a GPU or link is near full.
+  readonly property var pressure: ready ? Hardware.labelSignal(module, frame, gpu, isDisk ? (singleDisk ? disk : "all") : "") : null
+  readonly property color labelColor: !pressure || !Prefs.flag(settings, "pressureLabels") ? foreground
+    : pressure.level === 2 ? (service ? service.danger : foreground) : pressure.level === 1 ? (service ? service.warn : foreground) : foreground
+
   readonly property string figure: {
     if (!ready) return "…"
     switch (module) {
-      case "cpu": return Format.percent(cpu.usage ? cpu.usage.total : 0)
+      case "cpu": return wattMode ? Format.compactWatts(cpu.watts) : Format.percent(cpu.usage ? cpu.usage.total : 0)
       case "memory": return Format.percent(memoryPercent)
       case "vram": return vram === null ? Format.DASH : Format.percent(vram)
       case "battery": return battery ? Format.percent(battery.percent) : Format.DASH
       case "disks": return Format.percent(space.fraction * 100)
       case "gpu":
+        if (wattMode) {
+          if (gpu && gpu.asleep) return "Off"
+          return gpu ? Format.compactWatts(gpu.watts) : Format.DASH
+        }
         if (Hardware.gpuHasLoad(gpu)) return Format.percent(gpu.load)
         if (gpu && gpu.asleep) return "Off"
         return gpu ? Format.clockTiny(gpu.mhz) : Format.DASH
@@ -135,6 +164,7 @@ WidgetButton {
   // Graph series straight from the service's histories.
   readonly property var graphSeries: {
     if (!service) return []
+    if (wattMode) return [module === "cpu" ? service.series("power.cpu") : service.series("gpu.power:" + gpuKey)]
     if (module === "cpu") return [service.series("cpu.user"), service.series("cpu.system")]
     if (module === "memory") return [service.series("mem.used")]
     if (module === "gpu") return [service.series("gpu.load:" + gpuKey)]
@@ -152,6 +182,7 @@ WidgetButton {
     switch (module) {
       case "cpu":
         bits.push("CPU " + Format.percent(cpu.usage ? cpu.usage.total : 0))
+        if (Format.wattsText(cpu.watts)) bits.push(Format.wattsText(cpu.watts))
         if (Format.clockText(cpu.mhz)) bits.push(Format.clockText(cpu.mhz))
         if (Format.known(cpu.temp)) bits.push(Format.degreesLong(cpu.temp, unit))
         return bits.join(" · ") + "\nLoad " + Format.loadAverage(cpu.load) + " · up " + Format.duration(cpu.uptime)
@@ -199,7 +230,7 @@ WidgetButton {
   horizontalMargin: 5
   fixedWidth: vertical ? -1 : across.implicitWidth + scaledHorizontalMargin * 2
   fixedHeight: vertical ? Math.max(Style.bar.iconSlot, down.implicitHeight + Style.space(7)) : -1
-  tooltipText: describe()
+  tooltipText: describe() + (pressure && module !== "gpu" && module !== "vram" ? "\n" + pressure.text : "")
 
   readonly property real cell: Math.max(12, barSize - Style.space(6))
   readonly property real pictureWidth: vertical ? cell : (host ? host.graphWidth : 36)
@@ -238,6 +269,7 @@ WidgetButton {
       visible: !readout.isSensor && readout.labels === "icon"
       anchors.verticalCenter: parent.verticalCenter
       text: readout.glyph
+      color: readout.labelColor
       font.pixelSize: Style.bar.iconFont
     }
 
@@ -246,7 +278,7 @@ WidgetButton {
       visible: !readout.isSensor && readout.labels === "text"
       anchors.verticalCenter: parent.verticalCenter
       text: readout.name
-      color: readout.foreground
+      color: readout.labelColor
       family: readout.fontFamily
       maxHeight: readout.barSize - Style.space(3)
     }
@@ -255,6 +287,7 @@ WidgetButton {
       visible: !readout.isSensor && readout.labels === "inline"
       anchors.verticalCenter: parent.verticalCenter
       text: readout.name
+      color: readout.labelColor
       font.bold: true
     }
 
@@ -277,7 +310,20 @@ WidgetButton {
       visible: active
       anchors.verticalCenter: parent.verticalCenter
       sourceComponent: Column {
-        BarText { width: Math.ceil(wideSmall.advanceWidth); text: readout.upper; font.pixelSize: Style.font.caption; lineHeight: 0.95 }
+        spacing: 0
+        // Centre the figures, not the line boxes lineHeight trims underneath.
+        transform: Translate {
+          y: Graph.inkOffset(firstRate.baselineOffset, firstRate.height, rateCaps.tightBoundingRect.height / 100)
+        }
+        // Tight bounds come back in whole pixels, so measure a capital a
+        // hundred times larger.
+        TextMetrics {
+          id: rateCaps
+          font.family: readout.fontFamily
+          font.pixelSize: Style.font.caption * 100
+          text: "H"
+        }
+        BarText { id: firstRate; width: Math.ceil(wideSmall.advanceWidth); text: readout.upper; font.pixelSize: Style.font.caption; lineHeight: 0.95 }
         BarText { width: Math.ceil(wideSmall.advanceWidth); text: readout.lower; font.pixelSize: Style.font.caption; lineHeight: 0.95 }
       }
     }
@@ -344,6 +390,7 @@ WidgetButton {
     FitText {
       visible: !readout.isSensor && readout.labels !== "icon"
       text: readout.name
+      color: readout.labelColor
       font.bold: true
     }
     BarText {
@@ -351,6 +398,7 @@ WidgetButton {
       width: parent.width
       horizontalAlignment: Text.AlignHCenter
       text: readout.glyph
+      color: readout.labelColor
       font.pixelSize: Style.bar.iconFont
     }
 
@@ -411,13 +459,14 @@ WidgetButton {
     Kit.Bars {
       width: readout.pictureWidth
       height: readout.pictureHeight
-      barWidth: 1
+      barWidth: 2
       gap: 1
-      ceiling: 100
+      ceiling: readout.wattMode ? (readout.wattLimit > 0 ? readout.wattLimit : 0) : 100
+      floor: readout.wattMode ? 10 : 1
       series: readout.graphSeries
       revision: readout.revision
-      colors: readout.module === "vram" ? [readout.s2] : [readout.s1, readout.s2]
-      grader: readout.grader
+      colors: readout.wattMode ? [readout.s1] : (readout.module === "vram" ? [readout.s2] : [readout.s1, readout.s2])
+      grader: readout.barGrader
       baseColor: Util.alpha(readout.foreground, 0.28)
     }
   }
@@ -427,7 +476,7 @@ WidgetButton {
     Kit.Mirror {
       width: readout.pictureWidth
       height: readout.pictureHeight
-      barWidth: 1
+      barWidth: 2
       gap: 1
       up: readout.upSeries
       down: readout.downSeries

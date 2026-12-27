@@ -62,6 +62,22 @@ pub fn usage_between(a: &Times, b: &Times) -> Usage {
     }
 }
 
+/// Physical cores among `cpus`, or 0 when the kernel does not say. On ARM
+/// (Apple silicon) each cluster may number its cores from zero, so a core is
+/// known by its package, cluster and id together, as the kernel tells them
+/// apart.
+fn count_cores(root: &str, cpus: &[usize]) -> usize {
+    let mut cores = HashSet::new();
+    for &n in cpus {
+        let id = |file: &str| sys::read_text(format!("{root}/cpu{n}/topology/{file}")).unwrap_or_default();
+        let core = id("core_id");
+        if !core.is_empty() {
+            cores.insert((id("physical_package_id"), id("cluster_id"), core));
+        }
+    }
+    cores.len()
+}
+
 /// "0-3,8,10-11" as indices.
 pub fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
@@ -79,6 +95,7 @@ pub fn parse_cpu_list(text: &str) -> Vec<usize> {
 
 pub struct Cpu {
     stat: Probe,
+    pressure: Probe,
     loadavg: Probe,
     uptime: Probe,
     freqs: Vec<Probe>,
@@ -98,6 +115,9 @@ pub struct Cpu {
     pub temp_c: Option<f64>,
     pub load: [f64; 3],
     pub uptime_s: f64,
+    /// /proc/pressure/cpu avg10: (some, full), percent of the last 10 s
+    /// in which some (or every) task waited for the CPU.
+    pub stall: (f64, f64),
 }
 
 /// hwmon drivers that report the processor package, best first, with the
@@ -124,14 +144,10 @@ impl Cpu {
             })
             .unwrap_or_default();
         let online = sys::read_text("/sys/devices/system/cpu/online").map(|t| parse_cpu_list(&t)).unwrap_or_default();
-        let mut cores = HashSet::new();
+        let cores = count_cores("/sys/devices/system/cpu", &online);
         let mut freqs = Vec::new();
         for &n in &online {
-            let base = format!("/sys/devices/system/cpu/cpu{n}");
-            let pkg = sys::read_text(format!("{base}/topology/physical_package_id")).unwrap_or_default();
-            let core = sys::read_text(format!("{base}/topology/core_id")).unwrap_or_else(|| n.to_string());
-            cores.insert((pkg, core));
-            let f = format!("{base}/cpufreq/scaling_cur_freq");
+            let f = format!("/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq");
             if sys::exists(&f) {
                 freqs.push(Probe::new(f));
             }
@@ -140,6 +156,7 @@ impl Cpu {
         let efficiency = sys::read_text("/sys/devices/cpu_atom/cpus").map(|t| parse_cpu_list(&t)).unwrap_or_default();
         let mut cpu = Cpu {
             stat: Probe::new("/proc/stat"),
+            pressure: Probe::new("/proc/pressure/cpu"),
             loadavg: Probe::new("/proc/loadavg"),
             uptime: Probe::new("/proc/uptime"),
             freqs,
@@ -152,13 +169,14 @@ impl Cpu {
             usage: Usage::default(),
             per_thread: Vec::new(),
             model,
-            cores: cores.len().max(1),
+            cores: cores.max(1),
             threads,
             efficiency,
             mhz: None,
             temp_c: None,
             load: [0.0; 3],
             uptime_s: 0.0,
+            stall: (0.0, 0.0),
         };
         cpu.find_temp();
         cpu
@@ -247,6 +265,10 @@ impl Cpu {
         }
         self.temp_c = self.temp.as_mut().and_then(|p| p.f64()).map(|m| m / 1000.0);
 
+        if let Some(text) = self.pressure.read() {
+            self.stall = crate::memory::parse_pressure(text);
+        }
+
         if let Some(text) = self.loadavg.read() {
             let mut it = text.split_ascii_whitespace().filter_map(|v| v.parse::<f64>().ok());
             self.load = [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)];
@@ -256,7 +278,7 @@ impl Cpu {
         }
     }
 
-    pub fn write(&self, j: &mut Json, watts: Option<f64>) {
+    pub fn write(&self, j: &mut Json, watts: Option<f64>, power_limit: Option<f64>) {
         j.obj("cpu");
         j.str("model", &self.model);
         j.uint("cores", self.cores as u64);
@@ -280,6 +302,11 @@ impl Cpu {
         j.opt("mhz", self.mhz, 0);
         j.opt("temp", self.temp_c, 1);
         j.opt("watts", watts, 1);
+        j.opt("powerLimit", power_limit, 0);
+        j.obj("stall");
+        j.num("some", self.stall.0, 2);
+        j.num("full", self.stall.1, 2);
+        j.end_obj();
         j.arr("load");
         for v in self.load {
             j.item_num(v, 2);
@@ -309,6 +336,33 @@ mod tests {
         let b = Times { user: 30, system: 10, idle: 50, iowait: 10, total: 100 };
         let u = usage_between(&a, &b);
         assert_eq!((u.total, u.user, u.system, u.iowait), (40.0, 30.0, 10.0, 10.0));
+    }
+
+    #[test]
+    fn cores_are_counted_per_cluster() {
+        let dir = std::env::temp_dir().join(format!("csc-cores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cpu = |i: usize, cluster: Option<&str>, core: &str| {
+            let topology = dir.join(format!("cpu{i}/topology"));
+            std::fs::create_dir_all(&topology).unwrap();
+            std::fs::write(topology.join("physical_package_id"), "0\n").unwrap();
+            std::fs::write(topology.join("core_id"), core).unwrap();
+            if let Some(cluster) = cluster {
+                std::fs::write(topology.join("cluster_id"), cluster).unwrap();
+            }
+        };
+        // Two threads of one core, then a second cluster counting from zero.
+        cpu(0, Some("0"), "0");
+        cpu(1, Some("0"), "0");
+        cpu(2, Some("0"), "1");
+        cpu(3, Some("1"), "0");
+        // A kernel without cluster ids.
+        cpu(4, None, "7");
+        let root = dir.to_string_lossy().to_string();
+        assert_eq!(count_cores(&root, &[0, 1]), 1);
+        assert_eq!(count_cores(&root, &[0, 1, 2, 3, 4]), 4);
+        assert_eq!(count_cores(&format!("{root}/missing"), &[0, 1, 2, 3, 4]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

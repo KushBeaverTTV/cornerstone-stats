@@ -403,6 +403,11 @@ Page {
       onPicked: function(v) { page.save("temperatureUnit", v) }
     }
     Switch {
+      label: "Pressure colors on labels"
+      on: page.flag("pressureLabels")
+      onFlipped: function(next) { page.save("pressureLabels", next) }
+    }
+    Switch {
       label: "Utilization colors"
       on: page.flag("utilizationColors")
       onFlipped: function(next) { page.save("utilizationColors", next) }

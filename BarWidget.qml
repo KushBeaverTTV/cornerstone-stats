@@ -7,6 +7,7 @@ import qs.Ui
 import "lib/Format.js" as Format
 import "lib/Hardware.js" as Hardware
 import "lib/Prefs.js" as Prefs
+import "Bridge.js" as Bridge
 import "ui/bar" as BarUi
 import "ui/kit" as Kit
 
@@ -19,7 +20,12 @@ Panel {
   moduleName: "cornerstone.stats"
   ipcTarget: ""
 
-  readonly property var service: bar && bar.shell ? bar.shell.serviceFor("cornerstone.stats") : null
+  // Only Omarchy's built-in bar looks the service up for a widget. On any other
+  // bar it comes from Bridge.js, and it is the same service either way.
+  readonly property var hostedService: bar && bar.shell && typeof bar.shell.serviceFor === "function"
+    ? bar.shell.serviceFor("cornerstone.stats") || null : null
+  property var bridgedService: null
+  readonly property var service: hostedService || bridgedService
   readonly property string key: "widget-" + Math.random().toString(36).slice(2, 9)
   readonly property var frame: service ? service.frame : ({})
   readonly property bool vertical: bar ? bar.vertical : false
@@ -91,6 +97,13 @@ Panel {
   property string processQuery: ""
   property bool typing: false
   property var searchBox: null
+  // The process group unfolded in the Processes block (its representative pid).
+  property int groupPid: 0
+  function toggleGroup(pid) {
+    var next = groupPid === pid ? 0 : pid
+    groupPid = next
+    if (service) service.expandGroup(next)
+  }
 
   // The Apps tab lists every process, so it wants the full list too.
   readonly property bool wantsEverything: tab === "apps" || processesOpen
@@ -149,16 +162,26 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (!opened) { typing = false; pointedTab = -1 }
+    if (!opened) { typing = false; pointedTab = -1; if (groupPid !== 0) toggleGroup(groupPid) }
     report()
   }
-  onTabChanged: report()
+  onTabChanged: { if (groupPid !== 0) toggleGroup(groupPid); report() }
   onWantsEverythingChanged: report()
   onSettingsChanged: report()
   onTabsChanged: if (tabs.concat(["settings"]).indexOf(tab) === -1) tab = tabs[0]
   onServiceChanged: if (service) { service.adopt(widget); report() }
   Component.onCompleted: if (service) { service.adopt(widget); report() }
   Component.onDestruction: if (service) service.release(widget)
+
+  // Bridge.js cannot announce a new service, so ask until there is one. It
+  // turns null again when the shell unloads the service, as on a plugin reload.
+  Timer {
+    interval: 500
+    repeat: true
+    triggeredOnStart: true
+    running: !widget.service
+    onTriggered: widget.bridgedService = Bridge.current()
+  }
 
   implicitWidth: strip.implicitWidth + Style.space(2)
   implicitHeight: vertical ? strip.implicitHeight : barSize

@@ -339,7 +339,20 @@ impl Procs {
         map.into_values().collect()
     }
 
-    pub fn write(&self, j: &mut Json, all: bool, by_drive: Option<&HashMap<String, Vec<Row>>>) {
+    /// The members of the process group whose representative is `pid`: every
+    /// process of the same user with the same display name.
+    pub fn group_members(&self, pid: u32) -> Option<Vec<&Proc>> {
+        let rep = self.list.iter().find(|p| p.pid == pid)?;
+        Some(self.list.iter().filter(|p| p.uid == rep.uid && p.name == rep.name).collect())
+    }
+
+    pub fn write(
+        &self,
+        j: &mut Json,
+        all: bool,
+        by_drive: Option<&HashMap<String, Vec<Row>>>,
+        group: Option<(u32, &HashMap<u32, Vec<(String, String, String)>>)>,
+    ) {
         let mut rows = self.groups(self.list.iter());
         j.obj("procs");
         j.uint("count", self.list.len() as u64);
@@ -387,6 +400,34 @@ impl Procs {
                 j.end_arr();
             }
             j.end_obj();
+        }
+        // The expanded process group the panel asked for (stdin `group PID`):
+        // its members, and the windows each one owns.
+        if let Some((pid, windows)) = group {
+            if let Some(members) = self.group_members(pid) {
+                j.obj("group");
+                j.uint("pid", pid as u64);
+                j.arr("members");
+                for m in members {
+                    j.begin_obj();
+                    j.uint("pid", m.pid as u64);
+                    j.uint("start", m.start);
+                    j.uint("mem", m.rss);
+                    j.num("cpu", m.cpu, 1);
+                    j.arr("windows");
+                    for (address, title, class) in windows.get(&m.pid).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        j.begin_obj();
+                        j.str("address", bounded(address, 20));
+                        j.str("title", bounded(title, 160));
+                        j.str("class", bounded(class, 120));
+                        j.end_obj();
+                    }
+                    j.end_arr();
+                    j.end_obj();
+                }
+                j.end_arr();
+                j.end_obj();
+            }
         }
         j.end_obj();
     }

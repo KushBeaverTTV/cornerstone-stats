@@ -13,16 +13,37 @@ a figure. Labels are stacked letters, the short name inline ("CPU 6%"), or a
 glyph. Click a readout to open its tab, right-click for btop, middle-click
 to refresh.
 
+- **Pressure colours on labels** (on by default, General settings): the
+  label turns the theme's warning or danger colour when CPU or memory tasks
+  stall (Linux PSI, 10% and 40% of the last 10 s), a drive answers slowly
+  (20 and 80 ms per request; 100 and 400 ms for spinning disks), the GPU or
+  VRAM is 85% or 95% full, or the default link carries 80% or 95% of its
+  speed. Hover the readout for the measurement.
+- **Wattage readouts**: CPU and GPU can show power draw instead of load or
+  usage: "Wattage" (a figure like 4.3W) or "Graph and wattage" (a history
+  graph graded against the device's power limit, and the figure).
+- The graphs draw every bar as a plain rectangle on whole screen pixels, so
+  bars and gaps stay sharp and even on fractional-scale displays (125%,
+  150%), and the stacked letters and two-line rates sit centred on the bar.
+
 The panel's tabs:
 
 - **Apps**: open apps grouped by the program that owns them, with that
   program's CPU and memory (child processes included). Bring here, Close,
   End task, Force kill. Below, every process, sortable by CPU, memory or
-  disk and searchable.
+  disk and searchable. On the Memory page the arrow beside a process group
+  unfolds its members with PID, memory and the Hyprland windows each owns;
+  a window can be closed on its own, and ending a process still asks first
+  (End task or Force kill).
 - **CPU, GPU, Memory, Disks, Network, Sensors, Power**: history graphs,
   per-core rings, VRAM and board power, memory pressure, volumes with TRIM
   checks and one-click fixes, per-program disk and network traffic, every
-  temperature and fan, where the power goes, the battery.
+  temperature and fan, where the power goes, the battery. Intel `i915`/`xe`
+  cards get a GPU load estimate from GT0 idle (RC6) residency and stay asleep
+  when idle; on Apple hardware the SMC fans come from the ACPI device (the
+  built-in GPU's phantom 0 rpm fan is dropped), Apple silicon cores are
+  counted per cluster, raw four-character SMC temperature keys are left out,
+  and the SMC's "Total System Power" is the headline Power total.
 - **Services**: Yours (units in ~/.config/systemd/user), Desktop, System.
   Start, stop, restart, logs. System actions ask for your password.
 - **Settings**: everything above, saved into the widget's entry in

@@ -7,6 +7,8 @@ use std::time::Instant;
 
 struct Zone {
     kind: String,
+    /// Long-term power limit (RAPL PL1), in watts, when the kernel exposes it.
+    limit_w: Option<f64>,
     energy: Probe,
     range: u64,
     last: Option<(u64, Instant)>,
@@ -35,6 +37,8 @@ pub struct Power {
     zones: Vec<Zone>,
     pub rapl_hint: bool,
     psu: Option<Probe>,
+    /// The whole machine's draw as an Apple silicon SMC measures it.
+    system: Option<Probe>,
     zen: Vec<Probe>,
 }
 
@@ -54,8 +58,10 @@ impl Power {
                 hint = true;
                 continue;
             }
+            let limit_w = sys::read_f64(format!("{dir}/constraint_0_power_limit_uw")).map(|v| v / 1e6).filter(|v| *v > 0.0);
             zones.push(Zone {
                 kind,
+                limit_w,
                 energy: Probe::new(path),
                 range: sys::read_u64(format!("{dir}/max_energy_range_uj")).unwrap_or(u64::MAX / 2),
                 last: None,
@@ -79,7 +85,8 @@ impl Power {
             }
         }
         let rapl_hint = hint && zones.is_empty();
-        Power { zones, rapl_hint, psu, zen }
+        let system = find_system("/sys/class/hwmon").map(Probe::new);
+        Power { zones, rapl_hint, psu, system, zen }
     }
 
     pub fn sample(&mut self) {
@@ -92,6 +99,17 @@ impl Power {
         let mut sum = None;
         for z in self.zones.iter().filter(|z| z.kind == kind) {
             if let Some(w) = z.watts {
+                *sum.get_or_insert(0.0) += w;
+            }
+        }
+        sum
+    }
+
+    /// The processor package's reported power limit (RAPL PL1), in watts.
+    pub fn package_limit(&self) -> Option<f64> {
+        let mut sum = None;
+        for z in self.zones.iter().filter(|z| z.kind == "package") {
+            if let Some(w) = z.limit_w {
                 *sum.get_or_insert(0.0) += w;
             }
         }
@@ -115,6 +133,7 @@ impl Power {
 
     pub fn write(&mut self, j: &mut Json) {
         let psu = self.psu.as_mut().and_then(|p| p.f64()).map(|v| v / 1e6);
+        let system = self.system.as_mut().and_then(|p| p.f64()).map(|v| v / 1e6);
         j.obj("power");
         j.obj("rapl");
         for kind in ["package", "core", "uncore", "dram", "psys"] {
@@ -122,7 +141,52 @@ impl Power {
         }
         j.end_obj();
         j.opt("psu", psu, 1);
+        j.opt("system", system, 1);
         j.bool("raplHint", self.rapl_hint);
         j.end_obj();
+    }
+}
+
+/// The whole machine's draw as an Apple silicon SMC measures it: the
+/// macsmc_hwmon chip's power input labelled "Total System Power".
+fn find_system(root: &str) -> Option<String> {
+    for hw in sys::list_dir(root) {
+        let path = format!("{root}/{hw}");
+        if sys::read_text(format!("{path}/name")).as_deref() != Some("macsmc_hwmon") {
+            continue;
+        }
+        let total = sys::list_dir(&path).into_iter().find(|e| {
+            e.starts_with("power")
+                && e.ends_with("_input")
+                && sys::read_text(format!("{path}/{}_label", &e[..e.len() - 6]))
+                    .is_some_and(|l| l.eq_ignore_ascii_case("total system power"))
+        });
+        if let Some(entry) = total {
+            return Some(format!("{path}/{entry}"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_smc_reports_the_whole_machine() {
+        let dir = std::env::temp_dir().join(format!("csc-smc-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chip = dir.join("hwmon3");
+        std::fs::create_dir_all(&chip).unwrap();
+        std::fs::write(chip.join("name"), "macsmc_hwmon\n").unwrap();
+        for (key, label) in [("power1", "AC Input Power"), ("power2", "Total System Power")] {
+            std::fs::write(chip.join(format!("{key}_label")), label).unwrap();
+            std::fs::write(chip.join(format!("{key}_input")), "8200000\n").unwrap();
+        }
+        let root = dir.to_string_lossy().to_string();
+        assert_eq!(find_system(&root), Some(format!("{root}/hwmon3/power2_input")));
+        std::fs::write(chip.join("name"), "other\n").unwrap();
+        assert_eq!(find_system(&root), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

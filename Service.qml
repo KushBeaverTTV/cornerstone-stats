@@ -6,6 +6,7 @@ import qs.Commons as Commons
 import "lib/Format.js" as Format
 import "lib/Hardware.js" as Hardware
 import "lib/Palette.js" as Palette
+import "Bridge.js" as Bridge
 
 // One collector per shell, shared by every copy of the bar widget on every
 // screen. It keeps the latest frame, the histories the graphs draw, the
@@ -77,8 +78,10 @@ Item {
     record("cpu.user", usage.user)
     record("cpu.system", usage.system)
     record("cpu.total", usage.total)
+    record("cpu.pressure", cpu.stall ? cpu.stall.some : null)
     var mem = f.memory || {}
     record("mem.used", mem.total > 0 ? Format.number(mem.used) / mem.total * 100 : null)
+    record("mem.pressure", mem.stall ? mem.stall.some : null)
     var net = f.network || {}
     record("net.rx", net.rx)
     record("net.tx", net.tx)
@@ -94,6 +97,7 @@ Item {
     for (var i = 0; i < cards.length; i++) {
       record("gpu.load:" + cards[i].id, cards[i].load)
       record("gpu.vram:" + cards[i].id, Hardware.vramPercent(cards[i]))
+      record("gpu.power:" + cards[i].id, cards[i].watts)
     }
     var power = Hardware.powerSummary(f)
     record("power.cpu", power.cpu)
@@ -153,6 +157,9 @@ Item {
   }
 
   function refresh() { send("refresh") }
+
+  // Expand one process group in the procs block (0 closes it).
+  function expandGroup(pid) { send("group " + (pid ? String(pid) : "0")) }
 
   property real publicIpAsked: 0
   property bool publicIpOwed: false
@@ -277,8 +284,11 @@ Item {
     function onAccentChanged() { themeFile.reload() }
   }
 
+  Component.onCompleted: Bridge.publish(service)
+
   Component.onDestruction: {
     stopping = true
+    Bridge.clear(service)
     retry.stop()
     if (collector.running) {
       collector.write("quit\n")

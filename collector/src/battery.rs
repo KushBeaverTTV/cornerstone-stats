@@ -3,7 +3,22 @@
 
 use crate::json::{bounded, Json};
 use crate::sys;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Reading `capacity`/`status` of a Bluetooth HID battery makes the kernel send
+/// a GET_REPORT to the device on every read. Devices like Apple's Magic Mouse
+/// answer slowly or not at all, and a per-second polling loop can make them
+/// drop the connection. Device batteries are therefore read at most once per
+/// this duration; system batteries are unaffected.
+const DEVICE_BATTERY_TTL: Duration = Duration::from_secs(600);
+
+/// How long to wait before retrying a device whose last read failed, so a
+/// transient failure is not held for the full TTL.
+const DEVICE_BATTERY_RETRY: Duration = Duration::from_secs(30);
+
+const PERIPHERAL_LIMIT: usize = 256;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Peripheral {
@@ -43,36 +58,71 @@ fn level_percent(level: &str) -> Option<f64> {
     }
 }
 
-/// Read every power supply under `base` (normally /sys/class/power_supply).
-/// None when there is neither a battery nor a device battery.
-pub fn read(base: &Path) -> Option<Battery> {
-    let mut b = Battery::default();
-    let mut main: Option<PathBuf> = None;
-    for name in sys::list_dir(base) {
-        let dir = base.join(&name);
-        let get = |f: &str| sys::read_text(dir.join(f)).filter(|s| !s.is_empty());
-        let kind = get("type").unwrap_or_default();
-        match kind.as_str() {
-            "Mains" | "USB" => {
-                if let Some(online) = get("online") {
-                    let on = online == "1";
-                    b.ac_online = Some(b.ac_online.unwrap_or(false) || on);
-                }
-            }
-            "Battery" => {
-                if get("scope").as_deref() == Some("Device") {
-                    b.peripherals.push(Peripheral {
-                        name: get("model_name").unwrap_or_else(|| name.clone()),
-                        percent: get("capacity").and_then(|v| v.parse().ok()).or_else(|| get("capacity_level").as_deref().and_then(level_percent)),
-                        status: get("status").unwrap_or_default(),
-                    });
-                } else if main.is_none() && get("present").as_deref() != Some("0") {
-                    main = Some(dir.clone());
-                }
-            }
-            _ => {}
-        }
+/// One cached device battery: `value` is the last successful record (kept
+/// across transient failures), timestamps come from a monotonic clock so
+/// wall-clock jumps cannot skew the refresh schedule.
+struct DeviceBattery {
+    value: Option<Peripheral>,
+    last_ok: Instant,
+    last_attempt: Instant,
+}
+
+/// Reads the power supplies under `/sys/class/power_supply`, keeping the
+/// peripheral battery cache between reads (see DEVICE_BATTERY_TTL).
+pub struct Reader {
+    cache: HashMap<String, DeviceBattery>,
+}
+
+impl Reader {
+    pub fn new() -> Self {
+        Reader { cache: HashMap::new() }
     }
+
+    /// Read every power supply under `base` (normally /sys/class/power_supply).
+    /// None when there is neither a battery nor a device battery.
+    pub fn read(&mut self, base: &Path) -> Option<Battery> {
+        self.read_at(base, Instant::now())
+    }
+
+    pub fn read_at(&mut self, base: &Path, now: Instant) -> Option<Battery> {
+        let mut b = Battery::default();
+        let mut main: Option<PathBuf> = None;
+        let mut device_entries: Vec<String> = Vec::new();
+        for name in sys::list_dir(base) {
+            let dir = base.join(&name);
+            let get = |f: &str| sys::read_text(dir.join(f)).filter(|s| !s.is_empty());
+            let kind = get("type").unwrap_or_default();
+            match kind.as_str() {
+                "Mains" | "USB" => {
+                    if let Some(online) = get("online") {
+                        let on = online == "1";
+                        b.ac_online = Some(b.ac_online.unwrap_or(false) || on);
+                    }
+                }
+                "Battery" => {
+                    let has_energy = dir.join("energy_full").exists() || dir.join("charge_full").exists();
+                    let is_device = get("scope").as_deref() == Some("Device")
+                        || name.starts_with("hid")
+                        || name.starts_with("wacom")
+                        || (!name.starts_with("BAT") && !has_energy);
+                    if is_device {
+                        // An absent battery, such as an unpaired stylus's on a
+                        // touchscreen, is skipped: reading its capacity or status
+                        // would query the device, and a touchscreen may answer
+                        // with an error the kernel logs each time. Reading
+                        // `present` does not query it.
+                        if get("present").as_deref() == Some("0") {
+                            continue;
+                        }
+                        device_entries.push(name.clone());
+                    } else if main.is_none() && get("present").as_deref() != Some("0") {
+                        main = Some(dir.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        b.peripherals = self.peripherals(base, &device_entries, now);
     if let Some(dir) = main {
         let num = |f: &str| sys::read_f64(dir.join(f));
         let text = |f: &str| sys::read_text(dir.join(f)).unwrap_or_default();
@@ -114,6 +164,53 @@ pub fn read(base: &Path) -> Option<Battery> {
         return None;
     }
     Some(b)
+    }
+}
+
+impl Reader {
+    /// Peripheral batteries for `entries`, each read at most once per
+    /// DEVICE_BATTERY_TTL. A failed read keeps the last value and retries after
+    /// DEVICE_BATTERY_RETRY. The cache follows the live device list.
+    fn peripherals(&mut self, base: &Path, entries: &[String], now: Instant) -> Vec<Peripheral> {
+        self.cache.retain(|entry, _| entries.iter().any(|live| live == entry));
+        let mut out = Vec::new();
+        for entry in entries {
+            let stale = match self.cache.get(entry) {
+                None => true,
+                Some(device) => {
+                    let failed = device.value.is_none() || device.last_attempt > device.last_ok;
+                    let wait = if failed { DEVICE_BATTERY_RETRY } else { DEVICE_BATTERY_TTL };
+                    now.duration_since(device.last_attempt) >= wait
+                }
+            };
+            if stale {
+                let dir = base.join(entry);
+                let get = |f: &str| sys::read_text(dir.join(f)).filter(|s| !s.is_empty());
+                let record = get("capacity").and_then(|v| v.parse::<f64>().ok()).or_else(|| get("capacity_level").as_deref().and_then(level_percent)).map(|percent| Peripheral {
+                    name: get("model_name").unwrap_or_else(|| entry.clone()),
+                    percent: Some(percent),
+                    status: get("status").unwrap_or_default(),
+                });
+                let device = self.cache.entry(entry.clone()).or_insert_with(|| DeviceBattery {
+                    value: None,
+                    last_ok: now,
+                    last_attempt: now,
+                });
+                device.last_attempt = now;
+                if let Some(value) = record {
+                    device.last_ok = now;
+                    device.value = Some(value);
+                }
+            }
+            if out.len() >= PERIPHERAL_LIMIT {
+                continue;
+            }
+            if let Some(value) = self.cache.get(entry).and_then(|device| device.value.as_ref()) {
+                out.push(value.clone());
+            }
+        }
+        out
+    }
 }
 
 pub fn write(j: &mut Json, battery: &Option<Battery>) {
@@ -181,7 +278,7 @@ mod tests {
             ("model_name", "5B10W51867"), ("technology", "Li-poly"),
         ]);
         supply(&base, "hidpp_battery_0", &[("type", "Battery"), ("scope", "Device"), ("model_name", "MX Master 3"), ("capacity_level", "High"), ("status", "Discharging")]);
-        let b = read(&base).unwrap();
+        let b = Reader::new().read(&base).unwrap();
         assert!(b.present);
         assert_eq!(b.percent, Some(50.0));
         assert_eq!(b.ac_online, Some(false));
@@ -207,13 +304,75 @@ mod tests {
             ("type", "Battery"), ("status", "Charging"), ("charge_now", "2000000"), ("charge_full", "4000000"),
             ("charge_full_design", "4000000"), ("current_now", "1000000"), ("voltage_now", "10000000"), ("voltage_min_design", "10000000"),
         ]);
-        let b = read(&base).unwrap();
+        let b = Reader::new().read(&base).unwrap();
         assert_eq!(b.energy_now, Some(20.0));
         assert_eq!(b.percent, Some(50.0));
         assert_eq!(b.time_to_full, Some(120.0));
         let empty = base.join("none");
         fs::create_dir_all(&empty).unwrap();
-        assert_eq!(read(&empty), None);
+        assert_eq!(Reader::new().read(&empty), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_absent_peripheral_battery_is_never_read() {
+        let base = std::env::temp_dir().join(format!("csc-bat-absent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        supply(&base, "hid-0018:04F3:2F5E.0002-battery-11", &[("type", "Battery"), ("scope", "Device"), ("present", "0"), ("capacity", "50")]);
+        supply(&base, "hid-mouse-battery", &[("type", "Battery"), ("scope", "Device"), ("present", "1"), ("capacity", "80"), ("model_name", "Magic Mouse")]);
+        let b = Reader::new().read(&base).unwrap();
+        assert!(!b.present);
+        assert_eq!(b.peripherals.len(), 1);
+        assert_eq!(b.peripherals[0].name, "Magic Mouse");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_device_battery_is_read_once_per_ttl() {
+        let base = std::env::temp_dir().join(format!("csc-bat-ttl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        supply(&base, "hid-mouse-battery", &[("type", "Battery"), ("scope", "Device"), ("present", "1"), ("capacity", "80"), ("model_name", "Magic Mouse")]);
+        let mut reader = Reader::new();
+        let start = Instant::now();
+        let first = reader.read_at(&base, start).unwrap();
+        assert_eq!(first.peripherals[0].percent, Some(80.0));
+        fs::write(base.join("hid-mouse-battery/capacity"), "79\n").unwrap();
+        assert_eq!(reader.read_at(&base, start + Duration::from_secs(599)).unwrap().peripherals[0].percent, Some(80.0));
+        assert_eq!(reader.read_at(&base, start + DEVICE_BATTERY_TTL).unwrap().peripherals[0].percent, Some(79.0));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_last_value_and_is_retried_sooner() {
+        let base = std::env::temp_dir().join(format!("csc-bat-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        supply(&base, "hid-mouse-battery", &[("type", "Battery"), ("scope", "Device"), ("present", "1"), ("capacity", "50")]);
+        let mut reader = Reader::new();
+        let start = Instant::now();
+        assert_eq!(reader.read_at(&base, start).unwrap().peripherals[0].percent, Some(50.0));
+        fs::remove_file(base.join("hid-mouse-battery/capacity")).unwrap();
+        assert_eq!(reader.read_at(&base, start + DEVICE_BATTERY_TTL).unwrap().peripherals[0].percent, Some(50.0));
+        fs::write(base.join("hid-mouse-battery/capacity"), "40\n").unwrap();
+        let soon = start + DEVICE_BATTERY_TTL + DEVICE_BATTERY_RETRY;
+        assert_eq!(reader.read_at(&base, soon - Duration::from_secs(1)).unwrap().peripherals[0].percent, Some(50.0));
+        assert_eq!(reader.read_at(&base, soon).unwrap().peripherals[0].percent, Some(40.0));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn devices_follow_the_live_list() {
+        let base = std::env::temp_dir().join(format!("csc-bat-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        supply(&base, "hid-a-battery", &[("type", "Battery"), ("scope", "Device"), ("present", "1"), ("capacity", "10")]);
+        supply(&base, "hid-b-battery", &[("type", "Battery"), ("scope", "Device"), ("present", "1"), ("capacity", "20")]);
+        let mut reader = Reader::new();
+        let now = Instant::now();
+        reader.read_at(&base, now);
+        assert!(reader.cache.contains_key("hid-a-battery"));
+        fs::remove_dir_all(base.join("hid-a-battery")).unwrap();
+        let b = reader.read_at(&base, now).unwrap();
+        assert!(!reader.cache.contains_key("hid-a-battery"));
+        assert_eq!(b.peripherals[0].percent, Some(20.0));
         let _ = fs::remove_dir_all(&base);
     }
 }

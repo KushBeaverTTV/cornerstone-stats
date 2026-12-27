@@ -21,6 +21,11 @@ impl Probe {
         Probe { path: path.into(), file: None, buf: Vec::new(), failed_at: None }
     }
 
+    #[cfg(test)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The whole file as text, or None when it cannot be read right now.
     pub fn read(&mut self) -> Option<&str> {
         if self.file.is_none() {

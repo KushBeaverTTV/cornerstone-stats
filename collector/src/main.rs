@@ -32,6 +32,8 @@ struct Control {
     focus: String,
     public_ip: bool,
     refresh: bool,
+    /// Process group to expand in the procs block (0 = none).
+    group: u32,
     quit: bool,
     /// Something changed that the loop should act on before its next tick.
     wake: bool,
@@ -61,6 +63,7 @@ fn apply(line: &str, c: &mut Control) {
         }
         ("publicip", None) => c.public_ip = true,
         ("refresh", None) => c.refresh = true,
+        ("group", Some(v)) => c.group = v.parse::<u32>().unwrap_or(0),
         ("quit", None) => c.quit = true,
         _ => return,
     }
@@ -79,6 +82,7 @@ struct Collector {
     sensors_at: Option<Instant>,
     power: power::Power,
     battery: Option<battery::Battery>,
+    battery_reader: battery::Reader,
     battery_at: Option<Instant>,
     procs: procs::Procs,
     /// The first process reading after a quiet spell; per-process figures
@@ -117,6 +121,7 @@ impl Collector {
             sensors_at: None,
             power: power::Power::new(),
             battery: None,
+            battery_reader: battery::Reader::new(),
             battery_at: None,
             procs: procs::Procs::new(threads),
             procs_warming: false,
@@ -143,6 +148,7 @@ impl Collector {
         self.memory.sample();
         self.disks.sample();
         self.net.sample(c.detail > 0);
+        self.gpus.set_watching(focus == "gpu");
         self.gpus.sample(&mut self.gate);
         self.power.sample();
         if older(self.sensors_at, if c.detail > 0 { 0.9 } else { 1.9 }) {
@@ -150,7 +156,7 @@ impl Collector {
             self.sensors_at = Some(Instant::now());
         }
         if older(self.battery_at, 1.9) {
-            self.battery = battery::read(Path::new("/sys/class/power_supply"));
+            self.battery = self.battery_reader.read(Path::new("/sys/class/power_supply"));
             self.battery_at = Some(Instant::now());
         }
 
@@ -224,6 +230,7 @@ impl Collector {
 
         self.seq += 1;
         let watts = self.power.package().or_else(|| self.gpus.apu_watts());
+        let cpu_limit = self.power.package_limit().or_else(|| self.gpus.apu_watts_cap());
         let (nv_temps, nv_fans) = self.gpus.nvidia_sensors();
         let j = &mut self.out;
         j.clear();
@@ -236,7 +243,7 @@ impl Collector {
             j.item_str("Hyprland did not answer, so open apps cannot be listed.");
         }
         j.end_arr();
-        self.cpu.write(j, watts);
+        self.cpu.write(j, watts, cpu_limit);
         self.memory.write(j);
         self.gpus.write(j, self.gpu_procs.as_ref());
         self.disks.write(j);
@@ -249,7 +256,10 @@ impl Collector {
         self.power.write(j);
         battery::write(j, &self.battery);
         if want_procs && procs_ready && c.detail >= 1 {
-            self.procs.write(j, c.detail >= 2, self.by_drive.as_ref());
+            // Windows only matter for an expanded group; ask Hyprland then.
+            let windows = if c.group != 0 { hypr::windows_by_pid() } else { HashMap::new() };
+            let group = (c.group != 0).then_some((c.group, &windows));
+            self.procs.write(j, c.detail >= 2, self.by_drive.as_ref(), group);
         } else {
             j.null("procs");
         }
@@ -277,6 +287,7 @@ fn stream(interval: f64) -> i32 {
             focus: String::new(),
             public_ip: false,
             refresh: false,
+            group: 0,
             quit: false,
             wake: false,
         }),
@@ -359,6 +370,7 @@ fn once() -> i32 {
         focus: String::new(),
         public_ip: false,
         refresh: false,
+        group: 0,
         quit: false,
         wake: false,
     };
@@ -378,6 +390,7 @@ fn main() {
         ["once"] => once(),
         ["summon", addr] => hypr::summon(addr),
         ["close", pid] => hypr::close(pid),
+        ["close-window", address] => hypr::close_window(address),
         ["unit", scope, action, unit] => services::act(scope, action, unit),
         [] => stream(1.0),
         ["--interval", s] => match s.parse::<f64>() {
@@ -391,7 +404,7 @@ fn main() {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: cornerstone-stats-collector [--interval SECONDS] | once | summon ADDRESS | close PID | unit user|system start|stop|restart NAME.service"
+        "usage: cornerstone-stats-collector [--interval SECONDS] | once | summon ADDRESS | close PID | close-window ADDRESS | unit user|system start|stop|restart NAME.service"
     );
     2
 }
@@ -402,7 +415,7 @@ mod tests {
 
     #[test]
     fn commands() {
-        let mut c = Control { interval: 1.0, detail: 0, focus: String::new(), public_ip: false, refresh: false, quit: false, wake: false };
+        let mut c = Control { interval: 1.0, detail: 0, focus: String::new(), public_ip: false, refresh: false, group: 0, quit: false, wake: false };
         apply("detail 2", &mut c);
         apply("focus gpu", &mut c);
         apply("interval 0.01", &mut c);
@@ -412,7 +425,9 @@ mod tests {
         apply("interval NaN", &mut c);
         assert_eq!(c.interval, 0.1);
         apply("publicip", &mut c);
+        apply("group 1234", &mut c);
         apply("bogus 1", &mut c);
         assert!(c.public_ip && !c.quit);
+        assert_eq!(c.group, 1234);
     }
 }

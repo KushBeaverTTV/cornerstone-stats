@@ -4,6 +4,7 @@ use crate::json::{bounded, Json};
 use crate::sys::{self, Probe};
 use crate::wake::{self, Gate, Power};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -173,6 +174,9 @@ impl Hwmon {
 struct Card {
     id: String,
     device: String,
+    /// The DRM card directory (/sys/class/drm/cardN), where i915 keeps its
+    /// gt/ and power/ residency counters.
+    drm_dir: String,
     vendor: Vendor,
     driver: String,
     name: String,
@@ -199,14 +203,51 @@ pub struct GpuProc {
 pub struct Gpus {
     cards: Vec<Card>,
     nvidia: Option<Arc<Mutex<HashMap<String, (String, Reading)>>>>,
+    /// Compute processes from nvidia-smi, keyed by PCI address. Asked for right
+    /// after the GPU readings, while a sleeping card's read window is open.
+    nvidia_procs: Option<Arc<Mutex<HashMap<String, Vec<GpuProc>>>>>,
+    watching: Arc<AtomicBool>,
+    /// Last GT0 idle residency baseline per Intel card, for the load estimate.
+    intel_idle: HashMap<String, (Instant, i64)>,
     scanned: Instant,
 }
 
 impl Gpus {
     pub fn new() -> Self {
-        let mut g = Gpus { cards: Vec::new(), nvidia: None, scanned: Instant::now() };
+        let mut g = Gpus {
+            cards: Vec::new(),
+            nvidia: None,
+            nvidia_procs: None,
+            watching: Arc::new(AtomicBool::new(false)),
+            intel_idle: HashMap::new(),
+            scanned: Instant::now(),
+        };
         g.scan();
+        g.prime_intel();
         g
+    }
+
+    /// Record an initial GT0 idle residency baseline for always-on or awake
+    /// Intel cards, so the first sample already carries a rate. Suspended
+    /// cards are never touched.
+    fn prime_intel(&mut self) {
+        self.prime_intel_at(Instant::now());
+    }
+
+    fn prime_intel_at(&mut self, now: Instant) {
+        for card in &self.cards {
+            if card.vendor != Vendor::Intel || wake::power_of(&card.device) == Power::Asleep {
+                continue;
+            }
+            if let Some(idle) = intel_idle_ms(card) {
+                self.intel_idle.insert(card.id.clone(), (now, idle));
+            }
+        }
+    }
+
+    /// The panel is showing the GPU page, so NVIDIA process rows are wanted.
+    pub fn set_watching(&self, on: bool) {
+        self.watching.store(on, Ordering::Relaxed);
     }
 
     fn scan(&mut self) {
@@ -245,11 +286,17 @@ impl Gpus {
             } else {
                 (mem("mem_info_vram_used"), mem("mem_info_vram_total"))
             };
+            let drm_dir = format!("/sys/class/drm/{name}");
             let intel_freq = if vendor == Vendor::Intel {
-                [format!("/sys/class/drm/{name}/gt_cur_freq_mhz"), format!("{device}/tile0/gt0/freq0/cur_freq")]
-                    .into_iter()
-                    .find(|p| sys::exists(p))
-                    .map(Probe::new)
+                [
+                    format!("{drm_dir}/gt_cur_freq_mhz"),
+                    format!("{drm_dir}/gt/gt0/rps_cur_freq_mhz"),
+                    format!("{device}/tile0/gt0/freq0/act_freq"),
+                    format!("{device}/tile0/gt0/freq0/cur_freq"),
+                ]
+                .into_iter()
+                .find(|p| sys::exists(p))
+                .map(Probe::new)
             } else {
                 None
             };
@@ -260,6 +307,7 @@ impl Gpus {
                 vram_used: used.map(Probe::new),
                 vram_total: total.and_then(sys::read_f64),
                 device,
+                drm_dir,
                 vendor,
                 driver,
                 name,
@@ -284,26 +332,34 @@ impl Gpus {
             if let Some(smi) = sys::system_program("nvidia-smi") {
                 let shared = Arc::new(Mutex::new(HashMap::new()));
                 self.nvidia = Some(shared.clone());
+                let procs = Arc::new(Mutex::new(HashMap::new()));
+                self.nvidia_procs = Some(procs.clone());
+                let watching = self.watching.clone();
                 let devices: Vec<String> = self
                     .cards
                     .iter()
                     .filter(|c| c.vendor == Vendor::Nvidia)
                     .map(|c| c.device.clone())
                     .collect();
-                std::thread::spawn(move || nvidia_loop(smi, devices, shared));
+                std::thread::spawn(move || nvidia_loop(smi, devices, shared, procs, watching));
             }
         }
     }
 
     pub fn sample(&mut self, gate: &mut Gate) {
+        self.sample_at(gate, Instant::now());
+    }
+
+    fn sample_at(&mut self, gate: &mut Gate, now: Instant) {
         if self.scanned.elapsed() >= Duration::from_secs(60) {
             self.scan();
         }
         let nvidia = self.nvidia.as_ref().and_then(|m| m.lock().ok().map(|m| m.clone()));
         for c in &mut self.cards {
-            c.asleep = gate.asleep(&c.device);
+            c.asleep = gate.asleep_at(&c.device, now);
             if c.asleep {
                 c.reading = Reading::default();
+                self.intel_idle.remove(&c.id);
                 continue;
             }
             if c.vendor == Vendor::Nvidia && c.driver == "nvidia" {
@@ -315,7 +371,7 @@ impl Gpus {
                 }
                 continue;
             }
-            if !gate.may_read(&c.device) {
+            if !gate.may_read_at(&c.device, now) {
                 continue;
             }
             let mut r = Reading::default();
@@ -335,6 +391,16 @@ impl Gpus {
             if let Some(p) = c.intel_freq.as_mut() {
                 r.mhz = p.f64();
             }
+            // i915 has no gpu_busy_percent: estimate render load from the
+            // change in GT0 idle residency. A card that just woke has no
+            // baseline, so its load stays blank until the next read window.
+            if c.vendor == Vendor::Intel && r.load.is_none() {
+                let old = self.intel_idle.remove(&c.id);
+                if let Some(idle) = intel_idle_ms(c) {
+                    r.load = intel_busy(old, now, idle);
+                    self.intel_idle.insert(c.id.clone(), (now, idle));
+                }
+            }
             r.vram_used = c.vram_used.as_mut().and_then(|p| p.f64());
             r.vram_total = c.vram_total;
             c.reading = r;
@@ -344,6 +410,11 @@ impl Gpus {
     /// The watts of an integrated AMD card: on an APU that is the package.
     pub fn apu_watts(&self) -> Option<f64> {
         self.cards.iter().find(|c| c.integrated && c.vendor == Vendor::Amd).and_then(|c| c.reading.watts)
+    }
+
+    /// The power limit of an integrated AMD card: on an APU that is the CPU's.
+    pub fn apu_watts_cap(&self) -> Option<f64> {
+        self.cards.iter().find(|c| c.integrated && c.vendor == Vendor::Amd).and_then(|c| c.reading.watts_cap)
     }
 
     /// Readings for the sensors list of cards that have no hwmon (NVIDIA).
@@ -387,8 +458,18 @@ impl Gpus {
             j.opt("vramUsed", r.vram_used, 0);
             j.opt("vramTotal", r.vram_total, 0);
             if let Some(map) = procs {
+                let mut rows: Vec<GpuProc> = map.get(&c.id).cloned().unwrap_or_default();
+                if c.vendor == Vendor::Nvidia {
+                    if let Some(extra) = self.nvidia_procs.as_ref().and_then(|m| m.lock().ok()).and_then(|m| m.get(&c.id).cloned()) {
+                        for p in extra {
+                            if !rows.iter().any(|r| r.pid == p.pid) {
+                                rows.push(p);
+                            }
+                        }
+                    }
+                }
                 j.arr("procs");
-                for p in map.get(&c.id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                for p in &rows {
                     j.begin_obj();
                     j.uint("pid", p.pid as u64);
                     j.str("name", &p.name);
@@ -405,6 +486,41 @@ impl Gpus {
     }
 }
 
+/// Cumulative GT0 idle residency is in milliseconds. A reset or a first
+/// sample has no rate.
+fn intel_busy(old: Option<(Instant, i64)>, now: Instant, idle: i64) -> Option<f64> {
+    let (then, prev) = old?;
+    let elapsed = now.saturating_duration_since(then).as_secs_f64() * 1000.0;
+    (elapsed > 0.0 && idle >= prev).then(|| (100.0 * (1.0 - (idle - prev) as f64 / elapsed)).clamp(0.0, 100.0))
+}
+
+fn read_i64(path: impl AsRef<std::path::Path>) -> Option<i64> {
+    sys::read_text(path)?.parse().ok()
+}
+
+/// Cumulative GT0 idle residency in milliseconds for Intel `xe` and `i915`.
+/// Stops searching if `rc6_enable` explicitly reports `0`, because a frozen
+/// counter would otherwise read as 100% load. Sums optional `rc6p`/`rc6pp`
+/// deep-idle counters in the selected `i915` directory so deeper RC6 states
+/// count as idle rather than busy.
+fn intel_idle_ms(card: &Card) -> Option<i64> {
+    let xe_path = format!("{}/tile0/gt0/gtidle/idle_residency_ms", card.device);
+    if let Some(idle) = read_i64(xe_path).filter(|v| *v >= 0) {
+        return Some(idle);
+    }
+    for dir in [format!("{}/gt/gt0", card.drm_dir), format!("{}/power", card.drm_dir)] {
+        if read_i64(format!("{dir}/rc6_enable")) == Some(0) {
+            return None;
+        }
+        if let Some(base) = read_i64(format!("{dir}/rc6_residency_ms")).filter(|v| *v >= 0) {
+            let deep = read_i64(format!("{dir}/rc6p_residency_ms")).filter(|v| *v >= 0).unwrap_or(0);
+            let deepest = read_i64(format!("{dir}/rc6pp_residency_ms")).filter(|v| *v >= 0).unwrap_or(0);
+            return Some(base.saturating_add(deep).saturating_add(deepest));
+        }
+    }
+    None
+}
+
 fn sensors_is_pci(s: &str) -> bool {
     crate::sensors::is_pci_address(s)
 }
@@ -412,11 +528,33 @@ fn sensors_is_pci(s: &str) -> bool {
 /// Every nvidia-smi call wakes every NVIDIA card, so ask only while none is
 /// suspended, every 2 s for cards that never sleep and every 7 s otherwise,
 /// which leaves an idle card room to suspend between questions.
-fn nvidia_loop(smi: std::path::PathBuf, devices: Vec<String>, shared: Arc<Mutex<HashMap<String, (String, Reading)>>>) {
+const NVIDIA_APPS_QUERY: &str = "pid,process_name,used_memory";
+
+/// One nvidia-smi compute-apps row: "1234, /usr/bin/python3, 512".
+pub fn parse_nvidia_app(line: &str) -> Option<GpuProc> {
+    let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if f.len() < 3 {
+        return None;
+    }
+    let pid: u32 = f[0].parse().ok()?;
+    let path = f[1].rsplit('/').next().unwrap_or(f[1]);
+    let name = if path.is_empty() { f[1].to_string() } else { path.to_string() };
+    let mib: f64 = f[2].parse().ok().filter(|v: &f64| *v >= 0.0).unwrap_or(0.0);
+    Some(GpuProc { pid, name: bounded(&name, 64).to_string(), count: 1, load: 0.0, vram: (mib * 1048576.0) as u64 })
+}
+
+fn nvidia_loop(
+    smi: std::path::PathBuf,
+    devices: Vec<String>,
+    shared: Arc<Mutex<HashMap<String, (String, Reading)>>>,
+    procs: Arc<Mutex<HashMap<String, Vec<GpuProc>>>>,
+    watching: Arc<AtomicBool>,
+) {
     loop {
         let powers: Vec<Power> = devices.iter().map(|d| wake::power_of(d)).collect();
         let asleep = powers.iter().any(|p| *p == Power::Asleep);
         let pause = if powers.iter().any(|p| matches!(p, Power::Idleable(_))) { 7 } else { 2 };
+        let started = Instant::now();
         if !asleep {
             let out = sys::run(
                 &smi,
@@ -429,11 +567,41 @@ fn nvidia_loop(smi: std::path::PathBuf, devices: Vec<String>, shared: Arc<Mutex<
                     map.insert(id, (name, r));
                 }
             }
+            // The process list is asked for right after the readings, while
+            // the read window that woke the card is still open.
+            if watching.load(Ordering::Relaxed) {
+                let apps = sys::run(
+                    &smi,
+                    &[&format!("--query-compute-apps={NVIDIA_APPS_QUERY}"), "--format=csv,noheader,nounits"],
+                    Duration::from_secs(3),
+                );
+                let mut by_gpu: HashMap<String, Vec<GpuProc>> = HashMap::new();
+                // nvidia-smi lists no bus id here: ask which card runs them
+                // only when there is more than one NVIDIA card.
+                let default_id = devices.first().cloned().unwrap_or_default();
+                for line in apps.stdout.lines() {
+                    if let Some(p) = parse_nvidia_app(line) {
+                        by_gpu.entry(default_id.clone()).or_default().push(p);
+                    }
+                }
+                if let Ok(mut m) = procs.lock() {
+                    *m = by_gpu;
+                }
+            }
             if let Ok(mut m) = shared.lock() {
                 *m = map;
             }
         }
-        std::thread::sleep(Duration::from_secs(pause));
+        // Sleep in short steps so opening the GPU page does not wait a full
+        // idle pause before the first process list is asked for.
+        while started.elapsed() < Duration::from_secs(pause) {
+            let step = if watching.load(Ordering::Relaxed) { Duration::from_millis(250) } else { Duration::from_secs(1) };
+            let left = Duration::from_secs(pause).saturating_sub(started.elapsed());
+            std::thread::sleep(step.min(left));
+            if watching.load(Ordering::Relaxed) && started.elapsed() >= Duration::from_secs(1) {
+                break;
+            }
+        }
     }
 }
 
@@ -458,5 +626,179 @@ mod tests {
         assert_eq!(r.vram_used, Some(1024.0 * 1048576.0));
         assert_eq!(r.fan_percent, None);
         assert!(parse_nvidia_row("short, row").is_none());
+    }
+
+    fn fake_intel_card(root: &std::path::Path, driver: &str, control: &str, status: &str) -> Gpus {
+        let card_dir = root.join("card1");
+        let device = card_dir.join("device");
+        std::fs::create_dir_all(device.join("power")).unwrap();
+        std::fs::create_dir_all(root.join(driver)).unwrap();
+        std::os::unix::fs::symlink(root.join(driver), device.join("driver")).unwrap();
+        std::fs::write(device.join("power/control"), format!("{control}\n")).unwrap();
+        std::fs::write(device.join("power/runtime_status"), format!("{status}\n")).unwrap();
+        std::fs::write(device.join("power/autosuspend_delay_ms"), "10000\n").unwrap();
+        let freq = card_dir.join("gt_cur_freq_mhz");
+        std::fs::write(&freq, "900\n").unwrap();
+        let entry = Card {
+            id: "0000:00:02.0".to_string(),
+            device: device.to_string_lossy().to_string(),
+            drm_dir: card_dir.to_string_lossy().to_string(),
+            vendor: Vendor::Intel,
+            driver: driver.to_string(),
+            name: "Intel Arc Graphics".to_string(),
+            integrated: true,
+            boot_vga: true,
+            hwmon: None,
+            busy: None,
+            vram_used: None,
+            vram_total: None,
+            intel_freq: Some(Probe::new(freq)),
+            reading: Reading::default(),
+            asleep: false,
+        };
+        Gpus {
+            cards: vec![entry],
+            nvidia: None,
+            nvidia_procs: None,
+            watching: Arc::new(AtomicBool::new(false)),
+            intel_idle: HashMap::new(),
+            scanned: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn intel_busy_from_idle_residency() {
+        let then = Instant::now();
+        let now = then + Duration::from_secs(2);
+        assert_eq!(intel_busy(None, now, 0), None);
+        assert_eq!(intel_busy(Some((then, 200)), now, 100), None);
+        assert_eq!(intel_busy(Some((then, 200)), now, 1700), Some(25.0));
+        assert_eq!(intel_busy(Some((then, 200)), now, 2201), Some(0.0));
+    }
+
+    #[test]
+    fn i915_rc6_residency_estimates_load_and_respects_rc6_enable() {
+        let root = std::env::temp_dir().join(format!("csc-intel-rc6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut gpus = fake_intel_card(&root, "i915", "on", "active");
+        let card_dir = root.join("card1");
+        std::fs::create_dir_all(card_dir.join("gt/gt0")).unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_enable"), "1\n").unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "1000\n").unwrap();
+        let mut gate = Gate::default();
+
+        let start = Instant::now();
+        gpus.prime_intel_at(start);
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "2400\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(2));
+        let r = &gpus.cards[0].reading;
+        assert!((r.load.unwrap() - 30.0).abs() < 1e-6);
+        assert_eq!(r.mhz, Some(900.0));
+
+        // Disabled GT0 RC6 must stop searching instead of falling back to power/rc6_residency_ms.
+        std::fs::create_dir_all(card_dir.join("power")).unwrap();
+        std::fs::write(card_dir.join("power/rc6_residency_ms"), "5000\n").unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_enable"), "0\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(4));
+        assert!(gpus.cards[0].reading.load.is_none());
+
+        // Legacy single-GT i915 sums rc6, rc6p and rc6pp from cardN/power/.
+        std::fs::remove_dir_all(card_dir.join("gt")).unwrap();
+        std::fs::write(card_dir.join("power/rc6_enable"), "7\n").unwrap();
+        std::fs::write(card_dir.join("power/rc6_residency_ms"), "5000\n").unwrap();
+        std::fs::write(card_dir.join("power/rc6p_residency_ms"), "1000\n").unwrap();
+        std::fs::write(card_dir.join("power/rc6pp_residency_ms"), "500\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(5));
+        assert!(gpus.cards[0].reading.load.is_none());
+        std::fs::write(card_dir.join("power/rc6_residency_ms"), "5500\n").unwrap();
+        std::fs::write(card_dir.join("power/rc6p_residency_ms"), "1500\n").unwrap();
+        std::fs::write(card_dir.join("power/rc6pp_residency_ms"), "1000\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(7));
+        // Total idle rose by 500 + 500 + 500 = 1500 ms over 2000 ms -> 25% busy.
+        assert_eq!(gpus.cards[0].reading.load, Some(25.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intel_runtime_pm_gates_awake_cards_and_skips_suspended_cards() {
+        let root = std::env::temp_dir().join(format!("csc-intel-pm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut gpus = fake_intel_card(&root, "i915", "auto", "active");
+        let card_dir = root.join("card1");
+        let device = card_dir.join("device");
+        std::fs::create_dir_all(card_dir.join("gt/gt0")).unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_enable"), "1\n").unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "1000\n").unwrap();
+        let mut gate = Gate::default();
+
+        let start = Instant::now();
+        gpus.prime_intel_at(start);
+        // The first sample opens the read window and immediately reports a rate.
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "1700\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(1));
+        let first = &gpus.cards[0].reading;
+        assert!((first.load.unwrap() - 30.0).abs() < 1e-6);
+        assert_eq!(first.mhz, Some(900.0));
+
+        // During the 10 s + 1 s cooldown, sysfs changes are not read and the last reading repeats.
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "999999\n").unwrap();
+        std::fs::write(card_dir.join("gt_cur_freq_mhz"), "2000\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(5));
+        assert!((gpus.cards[0].reading.load.unwrap() - 30.0).abs() < 1e-6);
+        assert_eq!(gpus.cards[0].reading.mhz, Some(900.0));
+
+        // Once the cooldown expires, a fresh window reads updated residency over the whole span.
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "7200\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(12));
+        // Over 11 s (11000 ms), idle rose 5500 ms -> 50% busy.
+        assert_eq!(gpus.cards[0].reading.load, Some(50.0));
+        assert_eq!(gpus.cards[0].reading.mhz, Some(2000.0));
+
+        // A suspended Intel card is reported asleep without touching sysfs and drops its baseline.
+        std::fs::write(device.join("power/runtime_status"), "suspended\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(13));
+        assert!(gpus.cards[0].asleep);
+        assert!(gpus.cards[0].integrated);
+        assert!(gpus.cards[0].reading.load.is_none());
+
+        // Waking up opens a fresh window that records a baseline but no load yet.
+        std::fs::write(device.join("power/runtime_status"), "active\n").unwrap();
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "7300\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(14));
+        assert!(gpus.cards[0].reading.load.is_none());
+        assert_eq!(gpus.cards[0].reading.mhz, Some(2000.0));
+
+        // The cooldown repeats that blank reading without touching sysfs.
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "999999\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(16));
+        assert!(gpus.cards[0].reading.load.is_none());
+
+        // The next window reports load averaged over the whole cooldown.
+        std::fs::write(card_dir.join("gt/gt0/rc6_residency_ms"), "12800\n").unwrap();
+        gpus.sample_at(&mut gate, start + Duration::from_secs(25));
+        // Over 11 s (11000 ms), idle rose 5500 ms -> 50% busy.
+        assert_eq!(gpus.cards[0].reading.load, Some(50.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xe_gt0_idle_residency() {
+        let root = std::env::temp_dir().join(format!("csc-intel-xe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gpus = fake_intel_card(&root, "xe", "auto", "active");
+        let card = &gpus.cards[0];
+        let tile = root.join("card1/device/tile0/gt0/gtidle");
+        std::fs::create_dir_all(&tile).unwrap();
+        std::fs::write(tile.join("idle_residency_ms"), "4200\n").unwrap();
+        assert_eq!(intel_idle_ms(card), Some(4200));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nvidia_compute_apps() {
+        let p = parse_nvidia_app("1234, /usr/bin/python3, 512").unwrap();
+        assert_eq!((p.pid, p.name.as_str(), p.vram), (1234, "python3", 512 * 1048576));
+        assert_eq!(parse_nvidia_app("5678, /opt/llama-server, [N/A]").unwrap().vram, 0);
+        assert!(parse_nvidia_app("No running processes found").is_none());
     }
 }

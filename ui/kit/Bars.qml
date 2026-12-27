@@ -1,12 +1,17 @@
 import QtQuick
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
+import "../../lib/Graph.js" as Graph
 
-// A history drawn as thin upright bars, newest on the right; several series
-// stack in the order given (user under system). The arrays are the service's
-// own, updated in place, so `revision` says when to paint again. Edges snap
-// to device pixels so one-pixel bars stay sharp at any scale.
-Canvas {
+// A history drawn as upright bars, newest on the right; several series stack
+// in the order given (user under system). The arrays are the service's own,
+// updated in place, so `revision` says when to rebuild. Each bar is a plain
+// Rectangle with its edges on whole device pixels (Graph.historyRects): a
+// Canvas is a texture the scene graph resamples at a fractional scale, which
+// blurs the gaps between bars, and bars laid out in logical pixels round to
+// uneven widths.
+Item {
   id: bars
 
   property var series: []          // [[number|null]]
@@ -19,67 +24,82 @@ Canvas {
   property var grader: null        // percent -> colour, or null: one colour per series
   property real secondFade: 0.62   // later series under a grader keep their place
   property color baseColor: Util.alpha(Commons.Color.popups.text, 0.14)
+  property real headroom: 1.06
+  property bool showBaseline: true
 
-  readonly property int pitch: Math.max(1, barWidth + gap)
-  readonly property int slots: Math.max(1, Math.floor((width + gap) / pitch))
+  // Bars snap to the window's device pixels; Screen's ratio is a whole number
+  // on a fractional-scale output, between them.
+  readonly property real deviceScale: Graph.deviceScale(bars.QsWindow.window)
+  readonly property var layout: Graph.barLayout(width, barWidth, gap, deviceScale)
+  readonly property int seriesCount: Math.max(1, Array.isArray(series) ? series.length : 0)
+  // One cell per bar and series, each { x, y, width, height, color, fade }.
+  property var cells: []
 
-  antialiasing: false
-  renderStrategy: Canvas.Cooperative
-
-  function refresh() { if (visible && width > 0 && height > 0) requestPaint() }
-  onRevisionChanged: refresh()
-  onSeriesChanged: refresh()
-  onColorsChanged: refresh()
-  onGraderChanged: refresh()
-  onCeilingChanged: refresh()
-  onWidthChanged: refresh()
-  onHeightChanged: refresh()
-  onVisibleChanged: refresh()
-
-  onPaint: {
-    var ctx = getContext("2d")
-    ctx.reset()
-    var ratio = Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
-    function snap(v) { return Math.round(v * ratio) / ratio }
-    var px = 1 / ratio
-    var lists = Array.isArray(series) ? series : []
-    var length = 0
-    for (var s = 0; s < lists.length; s++) if (lists[s] && lists[s].length > length) length = lists[s].length
-    var first = Math.max(0, length - slots)
-    var room = Math.max(1, height - 1)
-
-    var top = ceiling
-    if (!(top > 0)) {
-      top = Math.max(1e-6, floor)
-      for (var i = first; i < length; i++) {
+  function rebuild() {
+    if (!(width > 0) || !(height > 0)) { cells = []; return }
+    var list = Array.isArray(series) ? series : []
+    var rects = Graph.historyRects(list, layout, height, showBaseline, ceiling, floor, headroom)
+    var out = new Array(layout.capacity * seriesCount)
+    // Grader colours follow the bar's total, the same for every series in it.
+    var totals = {}
+    if (grader) {
+      for (var i = 0; i < rects.length; i++) {
+        if (totals[rects[i].index] !== undefined) continue
         var sum = 0
-        for (var k = 0; k < lists.length; k++) sum += Number(lists[k] && lists[k][i]) || 0
-        if (sum > top) top = sum
+        for (var k = 0; k < list.length; k++) sum += Number(list[k] ? list[k][rects[i].index] : 0) || 0
+        totals[rects[i].index] = grader(sum)
       }
-      top *= 1.06
     }
+    for (var r = 0; r < rects.length; r++) {
+      var rect = rects[r]
+      var graded = grader ? totals[rect.index] : null
+      out[rect.bar * seriesCount + rect.series] = {
+        x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+        color: graded || colors[rect.series] || Commons.Color.accent,
+        fade: graded && rect.series > 0 ? secondFade : 1
+      }
+    }
+    cells = out
+  }
 
-    for (var j = first; j < length; j++) {
-      var x = snap(width - (length - j) * pitch + gap)
-      var y = height - 1
-      var total = 0
-      for (var t = 0; t < lists.length; t++) total += Number(lists[t] && lists[t][j]) || 0
-      var graded = grader ? grader(total) : null
-      for (var c = 0; c < lists.length; c++) {
-        var v = Number(lists[c] && lists[c][j]) || 0
-        if (v <= 0) continue
-        var h = Math.max(px, Math.min(room, v / top * room))
-        var upper = snap(y - h)
-        var lower = snap(y)
-        if (lower - upper < px) upper = lower - px
-        ctx.globalAlpha = graded && c > 0 ? secondFade : 1
-        ctx.fillStyle = graded || colors[c] || Commons.Color.accent
-        ctx.fillRect(x, upper, Math.max(px, snap(barWidth)), lower - upper)
-        y -= h
-      }
+  onRevisionChanged: rebuild()
+  onSeriesChanged: rebuild()
+  onColorsChanged: rebuild()
+  onGraderChanged: rebuild()
+  onCeilingChanged: rebuild()
+  onFloorChanged: rebuild()
+  onHeadroomChanged: rebuild()
+  onLayoutChanged: rebuild()
+  onWidthChanged: rebuild()
+  onHeightChanged: rebuild()
+  onShowBaselineChanged: rebuild()
+  onVisibleChanged: if (visible) rebuild()
+  Component.onCompleted: rebuild()
+
+  Repeater {
+    model: bars.cells.length
+
+    Rectangle {
+      required property int index
+      readonly property var cell: bars.cells[index] || null
+      visible: !!cell
+      x: cell ? cell.x : 0
+      y: cell ? cell.y : 0
+      width: cell ? cell.width : 0
+      height: cell ? cell.height : 0
+      antialiasing: false
+      color: cell ? cell.color : "transparent"
+      opacity: cell ? cell.fade : 1
     }
-    ctx.globalAlpha = 1
-    ctx.fillStyle = baseColor
-    ctx.fillRect(0, height - 1, width, 1)
+  }
+
+  Rectangle {
+    visible: bars.showBaseline
+    x: 0
+    y: bars.height - bars.layout.line
+    width: bars.width
+    height: bars.layout.line
+    antialiasing: false
+    color: bars.baseColor
   }
 }
